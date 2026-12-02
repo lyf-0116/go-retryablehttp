@@ -37,10 +37,28 @@ func (rt *RoundTripper) init() {
 func (rt *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	rt.once.Do(rt.init)
 
-	// Convert the request to be retryable.
-	retryableReq, err := FromRequest(req)
-	if err != nil {
-		return nil, err
+	// Convert the request to be retryable. Prefer GetBody when it is
+	// available so the original body is never buffered into memory here.
+	// FromRequest reads the entire req.Body via io.ReadAll and never closes
+	// it, which hangs streaming/pipe-backed bodies. Requests produced by
+	// net/http (and by this package's own Request.SetBody) populate GetBody
+	// whenever the body can be replayed.
+	var retryableReq *Request
+	if req.GetBody != nil {
+		retryableReq = &Request{Request: req}
+	} else {
+		var err error
+		retryableReq, err = FromRequest(req)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// RoundTripper contract: Close the request body once the underlying
+	// transport is done with it so streaming uploads can complete. The
+	// retryable client replays the body independently via GetBody.
+	if req.Body != nil {
+		defer req.Body.Close()
 	}
 
 	// Execute the request.

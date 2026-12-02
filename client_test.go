@@ -1403,3 +1403,103 @@ func TestClient_RedirectWithBody(t *testing.T) {
 		t.Fatalf("Expected the client to be redirected 2 times, got: %d", atomic.LoadInt32(&redirects))
 	}
 }
+
+// TestClient_Do_RetriesViaGetBody verifies that a request whose body is only
+// replayable through the standard GetBody hook is rebuilt correctly on retry,
+// rather than the second attempt being sent with an empty body.
+func TestClient_Do_RetriesViaGetBody(t *testing.T) {
+	payload := []byte("incremental-update")
+
+	var attempts int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("reading body: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("attempt %d got body %q, want %q", atomic.LoadInt32(&attempts), got, payload)
+		}
+		if atomic.AddInt32(&attempts, 1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	client := NewClient()
+	client.RetryWaitMin = time.Millisecond
+	client.RetryWaitMax = 10 * time.Millisecond
+
+	httpReq, err := http.NewRequest(http.MethodPut, ts.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq.Body = io.NopCloser(bytes.NewReader(payload))
+	httpReq.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(payload)), nil
+	}
+
+	req := &Request{Request: httpReq}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("Do failed: %v", err)
+	}
+	resp.Body.Close()
+
+	if got := atomic.LoadInt32(&attempts); got != 2 {
+		t.Fatalf("expected 2 attempts, got %d", got)
+	}
+}
+
+// TestClient_Do_DoesNotRetryNonRewindableBody ensures that a request carrying
+// a body with no replay mechanism is attempted exactly once: a retry would
+// send an already-consumed (empty) body. It also asserts that the body handed
+// to the transport is closed once Do returns.
+func TestClient_Do_DoesNotRetryNonRewindableBody(t *testing.T) {
+	var attempts int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&attempts, 1)
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Fatalf("reading body: %v", err)
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer ts.Close()
+
+	client := NewClient()
+	client.RetryWaitMin = time.Millisecond
+	client.RetryWaitMax = 10 * time.Millisecond
+
+	closed := make(chan struct{})
+	body := &closeTrackingReadCloser{
+		reader:  strings.NewReader("one-shot-body"),
+		onClose: func() { close(closed) },
+	}
+
+	httpReq, err := http.NewRequest(http.MethodPut, ts.URL, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a body that cannot be rebuilt: no GetBody, and the wrapped
+	// Request never installs the private ReaderFunc either.
+	httpReq.GetBody = nil
+	req := &Request{Request: httpReq}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("Do failed: %v", err)
+	}
+	resp.Body.Close()
+
+	if got := atomic.LoadInt32(&attempts); got != 1 {
+		t.Fatalf("expected exactly 1 attempt, got %d", got)
+	}
+
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request body was not closed")
+	}
+}

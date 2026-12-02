@@ -4,6 +4,7 @@
 package retryablehttp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestRoundTripper_implements(t *testing.T) {
@@ -143,4 +145,112 @@ func normalizeError(err error) error {
 	}
 
 	return err
+}
+
+// TestRoundTripper_RoundTrip_ClosesRequestBody makes sure RoundTrip honors the
+// http.RoundTripper contract and closes the request body once the transport
+// is finished with it. Previously FromRequest buffered the body with
+// io.ReadAll and never closed it, leaving pipe-backed uploads stuck.
+func TestRoundTripper_RoundTrip_ClosesRequestBody(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Fatalf("reading body: %v", err)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	rt := &RoundTripper{Client: NewClient()}
+
+	pr, pw := io.Pipe()
+	closed := make(chan struct{})
+	body := &closeTrackingReadCloser{reader: pr, onClose: func() { close(closed) }}
+
+	go func() {
+		_, _ = pw.Write([]byte("streaming payload"))
+		_ = pw.Close()
+	}()
+
+	req, err := http.NewRequest(http.MethodPost, ts.URL, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip failed: %v", err)
+	}
+	resp.Body.Close()
+
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request body was not closed")
+	}
+}
+
+// TestRoundTripper_RoundTrip_ReplaysPipeBodyOnRetry reproduces the batch
+// callback 429 scenario: a streaming body exposed through GetBody must be
+// replayed in full on every retry instead of the second attempt going out
+// with an empty body.
+func TestRoundTripper_RoundTrip_ReplaysPipeBodyOnRetry(t *testing.T) {
+	payload := []byte(`{"increment":1}`)
+
+	var attempts int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("reading body: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("attempt %d got body %q, want %q", atomic.LoadInt32(&attempts), got, payload)
+		}
+		if atomic.AddInt32(&attempts, 1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	client := NewClient()
+	client.RetryWaitMin = time.Millisecond
+	client.RetryWaitMax = 10 * time.Millisecond
+	rt := &RoundTripper{Client: client}
+
+	req, err := http.NewRequest(http.MethodPost, ts.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Body = io.NopCloser(bytes.NewReader(payload))
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(payload)), nil
+	}
+
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip failed: %v", err)
+	}
+	resp.Body.Close()
+
+	if got := atomic.LoadInt32(&attempts); got != 2 {
+		t.Fatalf("expected 2 attempts, got %d", got)
+	}
+}
+
+type closeTrackingReadCloser struct {
+	reader  io.Reader
+	onClose func()
+}
+
+func (c *closeTrackingReadCloser) Read(p []byte) (int, error) {
+	return c.reader.Read(p)
+}
+
+func (c *closeTrackingReadCloser) Close() error {
+	c.onClose()
+	if rc, ok := c.reader.(io.Closer); ok {
+		return rc.Close()
+	}
+	return nil
 }

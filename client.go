@@ -686,22 +686,55 @@ func (c *Client) Do(req *Request) (*http.Response, error) {
 	var shouldRetry bool
 	var doErr, respErr, checkErr, prepareErr error
 
+	// bodyReplay produces a fresh, readable copy of the request body for
+	// every attempt. Prefer the private ReaderFunc used by requests built
+	// through this package; fall back to the standard GetBody so requests
+	// arriving via RoundTripper/StandardClient can be replayed as well.
+	var bodyReplay func() (io.ReadCloser, error)
+	if req.body != nil {
+		bodyReplay = func() (io.ReadCloser, error) {
+			body, err := req.body()
+			if err != nil {
+				return nil, err
+			}
+			if rc, ok := body.(io.ReadCloser); ok {
+				return rc, nil
+			}
+			return io.NopCloser(body), nil
+		}
+	} else if req.GetBody != nil {
+		bodyReplay = req.GetBody
+	}
+
+	// activeBody is the body handed to the transport for the current
+	// attempt. Closing the previous one before each swap keeps dense retry
+	// loops from leaking readers (and the goroutines/connections behind
+	// streaming bodies).
+	var activeBody io.ReadCloser
+	defer func() {
+		if activeBody != nil {
+			activeBody.Close()
+		}
+	}()
+
 	for i := 0; ; i++ {
 		doErr, respErr, prepareErr = nil, nil, nil
 		attempt++
 
-		// Always rewind the request body when non-nil.
-		if req.body != nil {
-			body, err := req.body()
+		// Always rewind the request body when a replay mechanism exists.
+		if bodyReplay != nil {
+			body, err := bodyReplay()
 			if err != nil {
 				c.HTTPClient.CloseIdleConnections()
 				return resp, err
 			}
-			if c, ok := body.(io.ReadCloser); ok {
-				req.Body = c
-			} else {
-				req.Body = io.NopCloser(body)
+			// Close the body consumed by the previous attempt before
+			// swapping in the freshly rewound one.
+			if activeBody != nil {
+				activeBody.Close()
 			}
+			req.Body = body
+			activeBody = body
 		}
 
 		if c.RequestLogHook != nil {
@@ -753,6 +786,17 @@ func (c *Client) Do(req *Request) (*http.Response, error) {
 		}
 
 		if !shouldRetry {
+			break
+		}
+
+		// A request that carries a body but exposes no way to rebuild it
+		// cannot be retried safely: the second attempt would go out with
+		// an already-consumed (empty) body. Return the single-attempt
+		// result rather than silently turning an incremental update into
+		// a wipe. Requests with no body (both Body and GetBody nil) keep
+		// their normal retry behavior.
+		if bodyReplay == nil && req.Body != nil {
+			shouldRetry = false
 			break
 		}
 
